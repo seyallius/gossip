@@ -16,9 +16,9 @@ import (
 // /root/gossip-repro/bus_bugs_repro_test.go; the assertions of the drop and global-bus ones were
 // changed to the contract the fix adopted (see each test).
 
-const typ = event.EventType("t")
+const regTyp = event.EventType("t")
 
-func noop(context.Context, *event.Event) error { return nil }
+func regNoop(context.Context, *event.Event) error { return nil }
 
 // 1. Ids used to be "<type>-<rand(workers)>", so Workers=1 made every id collide and Unsubscribe
 // removed the first match instead of the subscription it was given.
@@ -26,15 +26,15 @@ func TestRegression_UnsubscribeRemovesExactlyThatSubscription(t *testing.T) {
 	eb := NewEventBus(&Config{Workers: 1, BufferSize: 8})
 	defer eb.Shutdown()
 	var first, second atomic.Int32
-	idFirst := eb.Subscribe(typ, func(context.Context, *event.Event) error { first.Add(1); return nil })
-	idSecond := eb.Subscribe(typ, func(context.Context, *event.Event) error { second.Add(1); return nil })
+	idFirst := eb.Subscribe(regTyp, func(context.Context, *event.Event) error { first.Add(1); return nil })
+	idSecond := eb.Subscribe(regTyp, func(context.Context, *event.Event) error { second.Add(1); return nil })
 	if idFirst == idSecond {
 		t.Fatalf("subscription ids collide: %q", idFirst)
 	}
 	if !eb.Unsubscribe(idSecond) {
 		t.Fatal("Unsubscribe reported no match")
 	}
-	eb.PublishSync(context.Background(), event.NewEvent(typ, nil))
+	eb.PublishSync(context.Background(), event.NewEvent(regTyp, nil))
 	if first.Load() != 1 || second.Load() != 0 {
 		t.Fatalf("wrong subscriber removed: first=%d second=%d", first.Load(), second.Load())
 	}
@@ -45,7 +45,7 @@ func TestRegression_SubscribeUnsubscribeDuringDispatch(t *testing.T) {
 	eb := NewEventBus(&Config{Workers: 4, BufferSize: 64})
 	defer eb.Shutdown()
 	for i := 0; i < 5; i++ {
-		eb.Subscribe(typ, noop)
+		eb.Subscribe(regTyp, regNoop)
 	}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -57,7 +57,7 @@ func TestRegression_SubscribeUnsubscribeDuringDispatch(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				eb.PublishSync(context.Background(), event.NewEvent(typ, nil))
+				eb.PublishSync(context.Background(), event.NewEvent(regTyp, nil))
 			}
 		}
 	}()
@@ -65,7 +65,7 @@ func TestRegression_SubscribeUnsubscribeDuringDispatch(t *testing.T) {
 		defer wg.Done()
 		defer close(stop)
 		for i := 0; i < 2000; i++ {
-			eb.Unsubscribe(eb.Subscribe(typ, noop))
+			eb.Unsubscribe(eb.Subscribe(regTyp, regNoop))
 		}
 	}()
 	wg.Wait()
@@ -79,7 +79,7 @@ func TestRegression_PublishAfterShutdownIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 200; i++ {
-		if eb.Publish(event.NewEvent(typ, nil)) {
+		if eb.Publish(event.NewEvent(regTyp, nil)) {
 			t.Fatal("Publish after Shutdown reported acceptance")
 		}
 	}
@@ -91,14 +91,14 @@ func TestRegression_PublishAfterShutdownIsRefused(t *testing.T) {
 // 3b. ...including publishers racing the Shutdown itself (run with -race).
 func TestRegression_PublishRacingShutdown(t *testing.T) {
 	eb := NewEventBus(&Config{Workers: 2, BufferSize: 4})
-	eb.Subscribe(typ, noop)
+	eb.Subscribe(regTyp, regNoop)
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 500; i++ {
-				eb.Publish(event.NewEvent(typ, nil))
+				eb.Publish(event.NewEvent(regTyp, nil))
 			}
 		}()
 	}
@@ -110,9 +110,9 @@ func TestRegression_PublishRacingShutdown(t *testing.T) {
 func TestRegression_ShutdownProcessesQueuedEvents(t *testing.T) {
 	eb := NewEventBus(&Config{Workers: 1, BufferSize: 100})
 	var handled atomic.Int32
-	eb.Subscribe(typ, func(context.Context, *event.Event) error { time.Sleep(time.Millisecond); handled.Add(1); return nil })
+	eb.Subscribe(regTyp, func(context.Context, *event.Event) error { time.Sleep(time.Millisecond); handled.Add(1); return nil })
 	for i := 0; i < 50; i++ {
-		if !eb.Publish(event.NewEvent(typ, nil)) {
+		if !eb.Publish(event.NewEvent(regTyp, nil)) {
 			t.Fatal("publish unexpectedly refused")
 		}
 	}
@@ -135,11 +135,11 @@ func TestRegression_FullBufferIsReported(t *testing.T) {
 	}})
 	release := make(chan struct{})
 	var handled atomic.Int32
-	eb.Subscribe(typ, func(context.Context, *event.Event) error { <-release; handled.Add(1); return nil })
+	eb.Subscribe(regTyp, func(context.Context, *event.Event) error { <-release; handled.Add(1); return nil })
 
 	accepted := 0
 	for i := 0; i < 20; i++ {
-		if eb.Publish(event.NewEvent(typ, nil)) {
+		if eb.Publish(event.NewEvent(regTyp, nil)) {
 			accepted++
 		}
 	}
@@ -159,17 +159,29 @@ func TestRegression_FullBufferIsReported(t *testing.T) {
 	}
 }
 
-// OnDrop may call back into the bus; it must run outside the bus lock.
+// OnDrop may call back into the bus, so it must run outside the bus lock. Shutdown takes the write
+// lock: called synchronously from a hook that ran under the read lock, it would hang forever.
 func TestRegression_OnDropMayShutDownTheBus(t *testing.T) {
 	var eb *EventBus
-	eb = NewEventBus(&Config{Workers: 1, BufferSize: 0, OnDrop: func(*event.Event, error) { go eb.Shutdown() }})
+	done := make(chan struct{})
+	var once sync.Once
+	eb = NewEventBus(&Config{Workers: 1, BufferSize: 1, ShutdownTimeout: 10 * time.Millisecond, OnDrop: func(*event.Event, error) {
+		eb.Shutdown() // synchronous, from inside the hook
+		once.Do(func() { close(done) })
+	}})
 	release := make(chan struct{})
-	eb.Subscribe(typ, func(context.Context, *event.Event) error { <-release; return nil })
-	for i := 0; i < 5; i++ {
-		eb.Publish(event.NewEvent(typ, nil))
+	defer close(release)
+	eb.Subscribe(regTyp, func(context.Context, *event.Event) error { <-release; return nil })
+	go func() {
+		for i := 0; i < 5; i++ { // the worker is parked on release, so the buffer fills and a publish drops
+			eb.Publish(event.NewEvent(regTyp, nil))
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnDrop hung calling Shutdown: the hook ran under the bus lock")
 	}
-	close(release)
-	eb.Shutdown()
 }
 
 // 6. A panicking subscriber used to kill the process (panicking_subscriber_main.go.txt). It is now an
@@ -184,11 +196,11 @@ func TestRegression_PanickingSubscriberIsContained(t *testing.T) {
 		reports <- report{id, err}
 	}})
 	var ran atomic.Int32
-	badID := eb.Subscribe(typ, func(context.Context, *event.Event) error { panic("a subscriber bug") })
-	eb.Subscribe(typ, func(context.Context, *event.Event) error { ran.Add(1); return nil })
+	badID := eb.Subscribe(regTyp, func(context.Context, *event.Event) error { panic("a subscriber bug") })
+	eb.Subscribe(regTyp, func(context.Context, *event.Event) error { ran.Add(1); return nil })
 
-	eb.Publish(event.NewEvent(typ, nil))
-	eb.Publish(event.NewEvent(typ, nil))
+	eb.Publish(event.NewEvent(regTyp, nil))
+	eb.Publish(event.NewEvent(regTyp, nil))
 	if err := eb.Shutdown(); err != nil {
 		t.Fatal(err)
 	}
@@ -202,8 +214,8 @@ func TestRegression_PanickingSubscriberIsContained(t *testing.T) {
 
 	errs := NewEventBus(DefaultConfig())
 	defer errs.Shutdown()
-	errs.Subscribe(typ, func(context.Context, *event.Event) error { panic("boom") })
-	if got := errs.PublishSync(context.Background(), event.NewEvent(typ, nil)); len(got) != 1 {
+	errs.Subscribe(regTyp, func(context.Context, *event.Event) error { panic("boom") })
+	if got := errs.PublishSync(context.Background(), event.NewEvent(regTyp, nil)); len(got) != 1 {
 		t.Fatalf("PublishSync should return the panic as one error, got %v", got)
 	}
 }
@@ -217,8 +229,8 @@ func TestRegression_OnErrorReceivesHandlerErrors(t *testing.T) {
 		gotID = id
 		got <- err
 	}})
-	id := eb.Subscribe(typ, func(context.Context, *event.Event) error { return sentinel })
-	eb.Publish(event.NewEvent(typ, nil))
+	id := eb.Subscribe(regTyp, func(context.Context, *event.Event) error { return sentinel })
+	eb.Publish(event.NewEvent(regTyp, nil))
 	eb.Shutdown()
 	if err := <-got; !errors.Is(err, sentinel) || gotID != id {
 		t.Fatalf("OnError got id=%q err=%v", gotID, err)
@@ -229,9 +241,9 @@ func TestRegression_OnErrorReceivesHandlerErrors(t *testing.T) {
 func TestRegression_PanickingOnErrorHookIsContained(t *testing.T) {
 	var ran atomic.Int32
 	eb := NewEventBus(&Config{Workers: 1, BufferSize: 4, OnError: func(*event.Event, string, error) { panic("hook bug") }})
-	eb.Subscribe(typ, func(context.Context, *event.Event) error { ran.Add(1); return errors.New("x") })
-	eb.Publish(event.NewEvent(typ, nil))
-	eb.Publish(event.NewEvent(typ, nil))
+	eb.Subscribe(regTyp, func(context.Context, *event.Event) error { ran.Add(1); return errors.New("x") })
+	eb.Publish(event.NewEvent(regTyp, nil))
+	eb.Publish(event.NewEvent(regTyp, nil))
 	eb.Shutdown()
 	if ran.Load() != 2 {
 		t.Fatalf("worker died after hook panic: ran=%d", ran.Load())

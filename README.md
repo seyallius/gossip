@@ -22,8 +22,9 @@ replacement for Kafka, NATS or Redis Pub/Sub.
 
 ## ⬆️ Upgrading
 
-Three behaviours changed in a way existing code can notice. All of them are source-compatible --
-nothing stops compiling -- so they are worth reading before you upgrade.
+Several behaviours changed in a way existing code can notice. Most are source-compatible -- statement
+calls such as `bus.Publish(e)` still compile -- but read them before you upgrade. Removed or
+retyped API is listed at the end of this section.
 
 **`middleware.WithRecovery()` reports the panic instead of swallowing it.** It used to return nil, so
 a panicking handler was indistinguishable from a clean one. It now returns an `errors.ProcessingError`.
@@ -49,6 +50,13 @@ be logged or alerted on. See the delivery notes under Event Bus.
 buffered; it now delivers those events, waits for the workers, and cancels the context last. If your
 code sleeps after publishing to give handlers time to run, you can usually delete the sleep. It waits
 at most `Config.ShutdownTimeout` (5s by default) and returns a `TimeoutError` if that elapses.
+
+**Source-breaking changes since v2.2.0.** `bus.DriverType` and its constants (`DriverInMemory`,
+`DriverRedis`, `DriverValkey`, unused) and `filter.FilteredProcessor` (an unused exported struct) were
+removed. `bus.Config` now holds func fields, so it is no longer comparable and unkeyed literals
+(`Config{100, 1000}`) stop compiling -- use keyed fields. `Publish`, `Shutdown`, `InitGlobalBus` and
+`batch.Add` gained return values: calls as statements are fine, but a method value assigned to a
+`func(*event.Event)` variable, or an interface declaring the old signatures, no longer compiles.
 
 Smaller: the `*Errorf` error constructors now leave `Message` empty and put the formatted text in
 `Err`, which is what lets the format string wrap a cause with `%w`. `Error()` output is unchanged

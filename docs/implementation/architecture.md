@@ -344,27 +344,19 @@ or `Shutdown` deadlocked behind it. The bus wedged, a long way from the code tha
 ```go
 // PublishSync sends an event to all registered processors synchronously.
 func (eb *EventBus) PublishSync(ctx context.Context, event *Event) []error {
-    eb.mu.RLock()
-    processors := eb.subscriptions[event.Type]
-    eb.mu.RUnlock()
-
-    if len(processors) == 0 {
-        return nil
+    if event == nil {
+        return []error{NewInvalidEventErrorf("cannot publish a nil event")}
     }
 
-    var errors []error
-
-    for _, sub := range processors {
-        if err := sub.EProcessor(ctx, event); err != nil {
-            errors = append(errors, fmt.Errorf("handler %s: %w", sub.Id, err))
-        }
+    var errs []error
+    for _, he := range eb.dispatch(ctx, event) { // dispatch recovers a panicking processor into an error
+        errs = append(errs, fmt.Errorf("handler %s: %w", he.id, he.err))
     }
-
-    return errors
+    return errs
 }
 ```
 
-Synchronous publishing acquires a read lock to get the processors, then executes each processor in sequence. This is useful when immediate processing is required and the caller needs to know if any processors failed.
+Synchronous publishing shares `dispatch` with the workers: it reads the processors under a read lock, then executes each one in sequence, in the caller's goroutine. A panicking processor comes back as an error instead of unwinding the caller. This is useful when immediate processing is required and the caller needs to know if any processors failed.
 
 **Difference from `Publish()`:**
 - **Synchronous**: Runs processors **right now** in the current goroutine.
