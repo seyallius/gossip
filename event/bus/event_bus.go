@@ -6,7 +6,9 @@ package bus
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +27,12 @@ const (
 	defaultShutdownTimeout = 5 * time.Second
 )
 
+// Reasons passed to Config.OnDrop; compare with errors.Is.
+var (
+	ErrBufferFull = errors.New("event bus buffer is full")
+	ErrBusClosed  = errors.New("event bus is shut down")
+)
+
 // EventBus manages event publishing and subscription.
 type EventBus struct {
 	subscriptions map[event.EventType][]*sub.Subscription // subscriptions per event type; the slices are replaced, never edited in place
@@ -34,6 +42,9 @@ type EventBus struct {
 	shutdownTimeout time.Duration // how long Shutdown waits for buffered events to drain
 
 	subscriptionSeq atomic.Uint64 // monotonic counter behind every subscription ID
+	dropped         atomic.Uint64 // events Publish refused; see Dropped
+	onDrop          func(*event.Event, error)
+	onError         func(*event.Event, string, error)
 
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -53,6 +64,16 @@ type Config struct {
 	// Zero or negative means the default of 5 seconds; there is no "wait forever" setting, because a
 	// single wedged processor would otherwise hang process shutdown indefinitely.
 	ShutdownTimeout time.Duration
+
+	// OnDrop, if set, is called by Publish for every event it refuses, with the reason: ErrBufferFull
+	// or ErrBusClosed. It runs on the publisher's goroutine, so it must be cheap and must not block.
+	OnDrop func(event *event.Event, reason error)
+
+	// OnError, if set, is called for every error a subscriber returns -- or panic it raises, which is
+	// recovered and turned into an error -- while handling an event published with Publish. It runs on
+	// a worker goroutine, so a slow hook stalls that worker. PublishSync returns its errors to the
+	// caller instead and does not call OnError.
+	OnError func(event *event.Event, subscriptionId string, err error)
 }
 
 // ------------------------------------------ Constructor(s) ---------------------------------------- //
@@ -61,35 +82,26 @@ type Config struct {
 // It also starts the configured number of worker goroutines and creates
 // a context.WithCancel for cancellation.
 //
-// Out-of-range values are replaced by the defaults rather than honoured: a bus with zero workers
-// would accept events and never process them, and a zero buffer size makes the event channel
-// unbuffered, which turns Publish's non-blocking send into a drop whenever no worker happens to be
-// parked on the receive.
+// A nil cfg means DefaultConfig. NewEventBus panics if Workers < 1 or BufferSize < 0, because a bus
+// with no workers accepts events and never processes them. BufferSize 0 is honoured: the channel is
+// unbuffered, so Publish accepts an event only when a worker is idle at that instant.
 func NewEventBus(cfg *Config) *EventBus {
 	if cfg == nil {
 		cfg = DefaultConfig()
 	}
-
-	workers := cfg.Workers
-	if workers <= 0 {
-		workers = defaultWorkers
-	}
-	bufferSize := cfg.BufferSize
-	if bufferSize <= 0 {
-		bufferSize = defaultBufferSize
-	}
-	shutdownTimeout := cfg.ShutdownTimeout
-	if shutdownTimeout <= 0 {
-		shutdownTimeout = defaultShutdownTimeout
+	if err := cfg.validate(); err != nil {
+		panic(err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	bus := &EventBus{
 		subscriptions: make(map[event.EventType][]*sub.Subscription),
-		eventChan:     make(chan *event.Event, bufferSize), // buffered channel for async publishing - Publish reports a full buffer rather than blocking
+		eventChan:     make(chan *event.Event, cfg.BufferSize), // Publish never blocks on it: a full buffer is a reported drop
 
-		workers:         workers,
-		shutdownTimeout: shutdownTimeout,
+		workers:         cfg.Workers,
+		shutdownTimeout: cfg.shutdownTimeout(),
+		onDrop:          cfg.OnDrop,
+		onError:         cfg.OnError,
 
 		ctx:    ctx,
 		cancel: cancel,
@@ -98,6 +110,25 @@ func NewEventBus(cfg *Config) *EventBus {
 	bus.start()
 
 	return bus
+}
+
+// validate reports whether cfg can build a bus.
+func (c *Config) validate() error {
+	if c.Workers < 1 {
+		return fmt.Errorf("gossip: invalid Config: Workers must be >= 1, got %d", c.Workers)
+	}
+	if c.BufferSize < 0 {
+		return fmt.Errorf("gossip: invalid Config: BufferSize must be >= 0, got %d", c.BufferSize)
+	}
+	return nil
+}
+
+// shutdownTimeout is ShutdownTimeout with zero or negative replaced by the default.
+func (c *Config) shutdownTimeout() time.Duration {
+	if c.ShutdownTimeout <= 0 {
+		return defaultShutdownTimeout
+	}
+	return c.ShutdownTimeout
 }
 
 // DefaultConfig returns sensible default configuration.
@@ -182,33 +213,59 @@ func (eb *EventBus) PublishSync(ctx context.Context, eventToPub *event.Event) []
 	if eventToPub == nil {
 		return []error{goserr.NewInvalidEventErrorf("cannot publish a nil event")}
 	}
-	return eb.dispatch(ctx, eventToPub)
+	var errs []error
+	for _, he := range eb.dispatch(ctx, eventToPub) {
+		errs = append(errs, fmt.Errorf("handler %s: %w", he.id, he.err))
+	}
+	return errs
 }
 
-// Publish sends an event to all registered handlers asynchronously and reports whether the bus
-// accepted it. It never blocks: false means the event was dropped, either because the buffer was
-// full or because the bus is shut down. Callers that cannot tolerate a silent drop should check the
-// result and either retry, log it, or fall back to PublishSync.
+// Publish queues an event for the worker pool and reports whether the bus accepted it. It never
+// blocks. Handlers run concurrently on a pool of workers, so there is NO ordering guarantee between
+// events, not even two published back to back by the same goroutine.
+//
+// Delivery policy: when the buffer is full, or the bus is shut down, the event is dropped -- never
+// queued, never retried. Every drop makes Publish return false, increments Dropped, and calls
+// Config.OnDrop. Callers that cannot lose an event should check the result and retry, or use
+// PublishSync. A nil event is rejected with false but is not counted as a drop.
 func (eb *EventBus) Publish(eventToPub *event.Event) bool {
 	if eventToPub == nil {
 		return false
 	}
+	reason := eb.enqueue(eventToPub)
+	if reason == nil {
+		return true
+	}
+	// After the lock is released, so a hook that publishes or shuts the bus down cannot deadlock.
+	eb.dropped.Add(1)
+	if eb.onDrop != nil {
+		eb.onDrop(eventToPub, reason)
+	}
+	return false
+}
 
-	// The read lock is what makes the send safe against a concurrent Shutdown: Shutdown takes the
-	// write lock before closing eventChan, so the channel cannot be closed between the closed check
-	// and the send. Without it, publishing during shutdown panics with "send on closed channel".
+// Dropped returns how many events Publish has refused since the bus was created.
+func (eb *EventBus) Dropped() uint64 {
+	return eb.dropped.Load()
+}
+
+// enqueue tries to put the event on the channel and returns why it could not, or nil.
+//
+// The read lock is what makes the send safe against a concurrent Shutdown: Shutdown takes the write
+// lock before closing eventChan, so the channel cannot be closed between the closed check and the
+// send. Without it, publishing during shutdown panics with "send on closed channel".
+func (eb *EventBus) enqueue(eventToPub *event.Event) error {
 	eb.mu.RLock()
 	defer eb.mu.RUnlock()
 
 	if eb.closed {
-		return false
+		return ErrBusClosed
 	}
-
 	select {
 	case eb.eventChan <- eventToPub:
-		return true
-	default: // buffer full - drop the event and tell the caller
-		return false
+		return nil
+	default:
+		return ErrBufferFull
 	}
 }
 
@@ -264,12 +321,32 @@ func (eb *EventBus) worker() {
 	defer eb.wg.Done()
 
 	for eventToPub := range eb.eventChan {
-		_ = eb.dispatch(eb.ctx, eventToPub) // dispatch and ignore error
+		for _, he := range eb.dispatch(eb.ctx, eventToPub) {
+			eb.reportError(eventToPub, he)
+		}
 	}
 }
 
-// dispatch sends an event to all registered sub.EventProcessor(s).
-func (eb *EventBus) dispatch(ctx context.Context, eventToPub *event.Event) []error {
+// reportError hands a handler error to Config.OnError. A panicking hook is swallowed: the worker has
+// to outlive it, or one bad hook would take the process down -- the failure dispatch exists to prevent.
+func (eb *EventBus) reportError(eventToPub *event.Event, he handlerError) {
+	if eb.onError == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	eb.onError(eventToPub, he.id, he.err)
+}
+
+// handlerError is one failed subscription: its raw ID and the unwrapped error.
+type handlerError struct {
+	id  string
+	err error
+}
+
+// dispatch sends an event to all registered sub.EventProcessor(s) and returns what failed.
+// A processor that panics is recovered into an error for its own subscription; the remaining
+// subscribers still run.
+func (eb *EventBus) dispatch(ctx context.Context, eventToPub *event.Event) []handlerError {
 	eb.mu.RLock()
 	subscriptions := eb.subscriptions[eventToPub.Type]
 	eb.mu.RUnlock()
@@ -277,17 +354,27 @@ func (eb *EventBus) dispatch(ctx context.Context, eventToPub *event.Event) []err
 	// Iterating with the lock released is safe because neither Subscribe nor Unsubscribe rewrites any
 	// element this snapshot covers -- see the comments on each. Holding the lock for the whole loop
 	// would instead let one slow processor block every subscription change on the bus.
-	var pubErrs []error
+	var failed []handlerError
 	for _, subscription := range subscriptions {
 		if subscription.EProcessor == nil {
 			continue
 		}
-		if err := subscription.EProcessor(ctx, eventToPub); err != nil {
-			pubErrs = append(pubErrs, fmt.Errorf("handler %s: %w", subscription.Id, err))
+		if err := safeProcess(ctx, subscription.EProcessor, eventToPub); err != nil {
+			failed = append(failed, handlerError{id: subscription.Id, err: err})
 		}
 	}
 
-	return pubErrs
+	return failed
+}
+
+// safeProcess calls the processor and converts a panic into an error carrying the stack.
+func safeProcess(ctx context.Context, processor sub.EventProcessor, eventToPub *event.Event) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = goserr.NewProcessingErrorf("subscriber panicked: %v\n%s", r, debug.Stack())
+		}
+	}()
+	return processor(ctx, eventToPub)
 }
 
 // removeSubscriptionAt returns a new slice holding every subscription except the one at index i.

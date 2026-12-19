@@ -490,34 +490,6 @@ func TestEventBus_UnsubscribeDuringPublish(t *testing.T) {
 
 // ------------------------------------- Configuration Regressions ---------------------------------- //
 
-// TestEventBus_OutOfRangeConfigFallsBackToDefaults covers a zero-valued Config. Workers used to be
-// fed straight to rand.Intn, so Subscribe on such a bus panicked with "invalid argument to Intn";
-// even without that, zero workers means published events are never processed.
-func TestEventBus_OutOfRangeConfigFallsBackToDefaults(t *testing.T) {
-	bus := NewEventBus(&Config{})
-	defer bus.Shutdown()
-
-	if bus.workers != defaultWorkers {
-		t.Errorf("Expected %d workers, got %d", defaultWorkers, bus.workers)
-	}
-	if bus.shutdownTimeout != defaultShutdownTimeout {
-		t.Errorf("Expected a %v shutdown timeout, got %v", defaultShutdownTimeout, bus.shutdownTimeout)
-	}
-
-	processed := make(chan struct{}, 1)
-	bus.Subscribe(testdata.AuthEventLoginSuccess, func(ctx context.Context, event *event.Event) error {
-		processed <- struct{}{}
-		return nil
-	})
-	bus.Publish(event.NewEvent(testdata.AuthEventLoginSuccess, &testdata.LoginSuccessData{}))
-
-	select {
-	case <-processed:
-	case <-time.After(time.Second):
-		t.Error("Expected a bus built from a zero Config to process events")
-	}
-}
-
 // ---------------------------------------- Shutdown Regressions ------------------------------------ //
 
 // TestEventBus_ShutdownDrainsBufferedEvents pins the "graceful" in graceful shutdown. Shutdown used
