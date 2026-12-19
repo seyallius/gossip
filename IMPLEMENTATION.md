@@ -176,23 +176,19 @@ eventChan: make(chan *Event, cfg.BufferSize)
 
 When you call `Publish()`, the event goes into this channel. Workers pull from it.
 
-**Why buffered?** So `Publish()` doesn't block. If the channel is unbuffered and all workers are busy, `Publish()` would wait. With a buffer, it can dump 1000 events (or whatever `BufferSize` is) instantly, and workers process them when ready.
+**Why buffered?** `Publish()` never blocks: it does a non-blocking send, and a full channel is a reported drop. The buffer is what absorbs a burst -- with 1000 slots (or whatever `BufferSize` is) a burst of 1000 events is accepted instantly and the workers process them when ready. `BufferSize: 0` is allowed but means an unbuffered channel, where a publish succeeds only if a worker is idle at that instant.
 
 ##### `ctx context.Context` and `cancel context.CancelFunc`
 
 These are for **graceful shutdown**.
 
-When you call `Shutdown()`, it calls `cancel()`. This sends a signal to all workers: "Stop accepting new work, finish what you're doing, and exit."
+`ctx` is the context handed to every processor. `Shutdown()` first closes the event channel, which is the signal that tells the workers "no more events are coming: finish the backlog and exit", and calls `cancel()` only **last**, so the events it is draining still run under a live context.
 
 ```go
 ctx, cancel := context.WithCancel(context.Background())
 ```
 
-Workers check:
-```go
-case <-eb.ctx.Done():
-    return  // Exit
-```
+Workers do not select on `ctx.Done()`; they `range` over `eventChan`, which ends when the channel is closed and empty.
 
 ##### `wg sync.WaitGroup`
 
@@ -325,6 +321,9 @@ type Config struct {
     Workers         int           // Number of worker goroutines
     BufferSize      int           // Size of the event channel buffer
     ShutdownTimeout time.Duration // How long Shutdown waits for buffered events to drain
+
+    OnDrop  func(event *Event, reason error)                     // optional: Publish refused the event
+    OnError func(event *Event, subscriptionId string, err error) // optional: a subscriber failed
 }
 
 // DefaultConfig returns sensible default configuration.
@@ -339,10 +338,13 @@ func DefaultConfig() *Config {
 
 The configuration allows users to tune the event bus performance based on their workload characteristics. More workers can process events in parallel, while a larger buffer can handle bursty event loads.
 
-`NewEventBus` replaces any field left at zero or below with its default, rather than honouring it.
-None of those values describes a working bus: zero workers accepts events and never processes them,
-and a zero buffer makes the channel unbuffered, which turns `Publish`'s non-blocking send into a drop
-whenever no worker happens to be parked on the receive.
+`Workers` must be at least 1 and `BufferSize` at least 0, otherwise `NewEventBus` panics. `BufferSize: 0`
+is honoured and means an unbuffered channel, so `Publish` succeeds only if a worker is idle at that
+instant. A `ShutdownTimeout` of zero or below means the 5 second default.
+
+`OnDrop(event, reason)` is called by `Publish` for every event it refuses; `OnError(event, subscriptionId, err)`
+is called on a worker for every error or recovered panic a subscriber produces for a `Publish`ed event.
+Both are optional and must be quick and non-blocking.
 
 ### EventProcessor - What's a processor?
 
@@ -371,15 +373,21 @@ func NewEventBus(cfg *Config) *EventBus {
     if cfg == nil {
         cfg = DefaultConfig()
     }
+    if err := cfg.validate(); err != nil { // Workers >= 1, BufferSize >= 0
+        panic(err)
+    }
 
     ctx, cancel := context.WithCancel(context.Background())
 
     bus := &EventBus{
-        subscriptions: make(map[EventType][]*Subscription),
-        workers:       cfg.Workers,
-        eventChan:     make(chan *Event, cfg.BufferSize),
-        ctx:           ctx,
-        cancel:        cancel,
+        subscriptions:   make(map[EventType][]*Subscription),
+        eventChan:       make(chan *Event, cfg.BufferSize),
+        workers:         cfg.Workers,
+        shutdownTimeout: cfg.shutdownTimeout(), // zero or negative means 5 seconds
+        onDrop:          cfg.OnDrop,
+        onError:         cfg.OnError,
+        ctx:             ctx,
+        cancel:          cancel,
     }
 
     bus.start()
@@ -387,9 +395,19 @@ func NewEventBus(cfg *Config) *EventBus {
 }
 ```
 
-Note that the event channel is buffered with `cfg.BufferSize`. This allows for non-blocking publish operations up to the buffer capacity. The `context.WithCancel` creates a cancellation context that will be used during shutdown.
+Note that the event channel is buffered with `cfg.BufferSize`. This allows for non-blocking publish operations up to the buffer capacity.
 
-**Why `context.WithCancel`?** So we can signal all workers to stop when `Shutdown()` is called.
+**Why panic on a bad config?** Because none of the out-of-range values describes a usable bus, and the
+signature has no error to return. Zero workers accepts events and never processes them. A negative buffer
+size would panic in `make` anyway. A zero buffer size is *valid* -- it is an unbuffered channel -- but
+since `Publish` uses a non-blocking send, nearly every publish is then dropped, depending on whether a
+worker happens to be parked on the receive at that instant. Failing at construction puts the error where
+the mistake was made, instead of a later `Subscribe` or a bus that silently does nothing.
+
+**Hooks.** `Config.OnDrop` and `Config.OnError` are optional functions the bus calls when it refuses an
+event or a subscriber fails; they are covered under Publishing and `dispatch()` below.
+
+**Why `context.WithCancel`?** So the bus can tell processors it is done: `Shutdown()` cancels the context *last*, once the backlog has drained.
 
 ### Subscription Management
 
@@ -466,24 +484,36 @@ no in-flight reader can observe, or allocates a new array outright.
 #### Asynchronous Publishing
 
 ```go
-// Publish sends an event to all registered processors asynchronously.
+// Publish queues the event and reports whether the bus accepted it.
 func (eb *EventBus) Publish(event *Event) bool {
     if event == nil {
         return false
     }
+    reason := eb.enqueue(event)
+    if reason == nil {
+        return true
+    }
+    // Outside the lock, so a hook may publish or shut the bus down without deadlocking.
+    eb.dropped.Add(1)
+    if eb.onDrop != nil {
+        eb.onDrop(event, reason)
+    }
+    return false
+}
 
+// enqueue returns ErrBusClosed, ErrBufferFull, or nil if the event was queued.
+func (eb *EventBus) enqueue(event *Event) error {
     eb.mu.RLock()
     defer eb.mu.RUnlock()
 
     if eb.closed {
-        return false
+        return ErrBusClosed
     }
-
     select {
     case eb.eventChan <- event:
-        return true
-    default: // buffer full - drop the event and tell the caller
-        return false
+        return nil
+    default: // buffer full - the event is dropped, and the caller is told
+        return ErrBufferFull
     }
 }
 ```
@@ -496,7 +526,16 @@ channel is a **panic**, not an error. Checking a flag and then sending is not en
 close can land in between. `Shutdown` takes the write lock before closing, so holding the read lock
 across both the check and the send is what makes them mutually exclusive.
 
-**Why drop instead of block?** Because blocking the publisher could freeze your entire app. It's better to lose an event than hang the system. (You can adjust `BufferSize` to prevent this.)
+**Why drop instead of block?** Because blocking the publisher could freeze your entire app. It's better to lose an event, loudly, than hang the system. (You can adjust `BufferSize` to prevent this.)
+
+**Drop policy.** When the buffer is full, or the bus is shut down, the event is dropped: never queued, never
+retried. Each drop returns `false` from `Publish`, bumps `Dropped()`, and calls `Config.OnDrop(event, reason)`
+with `ErrBufferFull` or `ErrBusClosed`. The hook must be cheap and non-blocking. Callers that cannot lose an
+event check the result and retry, or use `PublishSync`.
+
+**There is no ordering guarantee.** Events are handled by a pool of `Workers` goroutines, so two events
+published one after the other can be handled in either order, or at the same time. Only `PublishSync`
+from a single goroutine runs handlers in order.
 
 **Why return a bool?** Because a dropped event nobody hears about is indistinguishable from one that
 was processed. Only the caller knows whether this particular event is worth a retry, a log line, a
@@ -560,7 +599,9 @@ func (eb *EventBus) worker() {
     defer eb.wg.Done()
 
     for event := range eb.eventChan {
-        _ = eb.dispatch(eb.ctx, event)
+        for _, he := range eb.dispatch(eb.ctx, event) {
+            eb.reportError(event, he) // calls Config.OnError, if set; a panicking hook is swallowed
+        }
     }
 }
 ```
@@ -577,29 +618,43 @@ events are coming"; the workers finish what is in it and exit on their own.
 #### dispatch() - Running processors
 
 ```go
-// dispatch sends an event to all registered processors.
-func (eb *EventBus) dispatch(ctx context.Context, event *Event) []error {
+// dispatch sends an event to all registered processors and returns what failed.
+func (eb *EventBus) dispatch(ctx context.Context, event *Event) []handlerError {
     eb.mu.RLock()
     subscriptions := eb.subscriptions[event.Type]
     eb.mu.RUnlock()
 
-    var pubErrs []error
+    var failed []handlerError
     for _, subscription := range subscriptions {
         if subscription.EProcessor == nil {
             continue
         }
-        if err := subscription.EProcessor(ctx, event); err != nil {
-            pubErrs = append(pubErrs, fmt.Errorf("handler %s: %w", subscription.Id, err))
+        if err := safeProcess(ctx, subscription.EProcessor, event); err != nil {
+            failed = append(failed, handlerError{id: subscription.Id, err: err})
         }
     }
 
-    return pubErrs
+    return failed
+}
+
+// safeProcess converts a panic in one processor into an error for that processor only.
+func safeProcess(ctx context.Context, p EventProcessor, event *Event) (err error) {
+    defer func() {
+        if r := recover(); r != nil {
+            err = NewProcessingErrorf("subscriber panicked: %v\n%s", r, debug.Stack())
+        }
+    }()
+    return p(ctx, event)
 }
 ```
 
+`handlerError` is the subscription's raw ID plus the unwrapped error. `PublishSync` wraps each as
+`handler <id>: <err>` and returns them; a worker hands each to `Config.OnError` instead, so the two
+paths never report the same failure twice.
+
 The dispatch method takes the read lock only long enough to read the slice header, then runs each
-processor and **collects** their errors rather than swallowing them. `PublishSync` returns that slice
-to its caller; a worker discards it.
+processor **in the calling goroutine**, collecting rather than swallowing their errors. `PublishSync`
+returns them to its caller; a worker hands them to `Config.OnError`.
 
 **Step by step:**
 1. Look up processors for this event type
@@ -607,6 +662,12 @@ to its caller; a worker discards it.
 3. Return every error, tagged with the subscription that produced it
 
 **Why not stop on error?** Because processors are independent. If the email processor fails, the audit processor should still run.
+
+**Why recover per processor?** A panic that escapes a processor unwinds the worker goroutine, and an
+unrecovered panic in any goroutine ends the whole process: one buggy subscriber would take the server
+down. Recovering around each call, not around the loop, means the subscribers after the broken one
+still get the event. The recovered value becomes a `ProcessingError` carrying the stack, so nothing is
+hidden -- it reaches `OnError` or the `PublishSync` result.
 
 **Why collect instead of log?** Because a library that logs on your behalf gives you one hard-coded
 destination and no way to react. Compose `middleware.WithLogging` with a destination of your choice.
@@ -1310,8 +1371,10 @@ func InitGlobalBus(cfg *Config) {
 The global bus uses `sync.Once` to ensure it's initialized only once, even in concurrent scenarios.
 
 Note that both functions share that `Once`. `InitGlobalBus` has to run before anything reaches for
-`GetGlobalBus`, or the defaults win and the custom config is silently ignored -- call it early in
-`main()`.
+`GetGlobalBus`. If the bus already exists with a different `Workers`, `BufferSize` or `ShutdownTimeout`,
+`InitGlobalBus` returns an error instead of silently ignoring the new config (a repeat call with an
+equivalent config is a no-op, and hooks are only accepted by the call that creates the bus) -- check
+that error, and call it early in `main()`.
 
 There are no package-level `Publish` or `Subscribe` shortcuts. Going through `GetGlobalBus()` keeps
 it visible at every call site that a process-wide singleton is involved.

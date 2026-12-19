@@ -107,7 +107,11 @@ import (
 )
 
 func main() {
-	eventBus := bus.InitGlobalBus(bus.DefaultConfig())
+	// InitGlobalBus must run before anything calls GetGlobalBus, and it reports a conflict
+	if err := bus.InitGlobalBus(bus.DefaultConfig()); err != nil {
+		panic(err)
+	}
+	eventBus := bus.GetGlobalBus()
 	defer eventBus.Shutdown()
 
 	// use eventBus just like above
@@ -331,11 +335,23 @@ defer func() {
 }()
 ```
 
-Every field falls back to its default when left at zero or below: 10 workers, a buffer of 1000, and a
-5 second shutdown timeout. Out-of-range values are replaced rather than honoured, since none of them
-describes a working bus -- zero workers accepts events and never processes them, and a zero buffer
-makes the channel unbuffered, which turns `Publish`'s non-blocking send into a drop whenever no worker
-happens to be free.
+`Workers` must be at least 1 and `BufferSize` at least 0, otherwise `NewEventBus` panics -- a bus with
+no workers would accept events and never process them. A `BufferSize` of 0 is honoured and means an
+unbuffered channel, so `Publish` succeeds only if a worker happens to be idle at that instant. A
+`ShutdownTimeout` of zero or below means the 5 second default. `DefaultConfig()` is 10 workers and a
+buffer of 1000.
+
+Two optional hooks report what would otherwise vanish. `OnDrop(event, reason)` is called for every event
+`Publish` refuses (`reason` is `ErrBufferFull` or `ErrBusClosed`); `OnError(event, subscriptionId, err)`
+is called for every error, or recovered panic, a subscriber produces for an event published with
+`Publish` (`PublishSync` returns its errors to the caller instead). They run on the publisher's and a
+worker's goroutine respectively, so keep them quick and non-blocking. `Dropped()` returns the running
+count of refused events.
+
+**There is no ordering guarantee.** Events are handled by a pool of `Workers` goroutines, so two events
+published one after the other can be handled in either order, or at the same time. Do not build on
+arrival order; if you need it, carry a sequence number in the event, or call `PublishSync` from one
+goroutine.
 
 ### Scope
 
@@ -416,8 +432,8 @@ processor := middleware.Chain(
 eventBus.Subscribe(UserCreated, processor)
 ```
 
-Note that `WithRecovery` is not optional insurance. A processor that panics takes down the worker
-goroutine, and with it the process -- the bus does not recover on your behalf.
+The bus already recovers a panicking processor, so `WithRecovery` is not what keeps the process alive.
+Use it so that middleware around it (`WithRetry`, `WithLogging`) sees the panic as a failure.
 
 ### 4. Batch Processing
 
@@ -509,10 +525,12 @@ func TestMyProcessor(t *testing.T) {
 - Use batch processing for high-volume scenarios
 
 ### 5. Check What the API Tells You
-- `Publish` returns `false` when the event was dropped -- a full buffer or a bus shutting down
+- `Publish` returns `false` when the event was dropped -- a full buffer or a bus shutting down; set
+  `Config.OnDrop` to log or alert on it
+- `Config.OnError` receives handler errors and recovered panics from `Publish`ed events
 - `Shutdown` returns an error when the backlog outran `ShutdownTimeout`
 - `BatchConfig.OnError` is the only way to learn that a batch failed
-- Wrap processors in `middleware.WithRecovery()`; an unrecovered panic takes down the process
+- Events have no ordering guarantee
 
 ## Next Steps
 

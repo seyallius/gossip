@@ -92,10 +92,10 @@ func TestUserCreationFlow(t *testing.T) {
 }
 ```
 
-### Testing Event Ordering
+### Testing That Every Event Is Handled (There Is No Ordering)
 
 ```go
-func TestEventOrdering(t *testing.T) {
+func TestEveryEventIsHandled(t *testing.T) {
     bus := gossip.NewEventBus(gossip.DefaultConfig())
     defer bus.Shutdown() // idempotent: safe alongside the explicit drain below
     
@@ -119,7 +119,9 @@ func TestEventOrdering(t *testing.T) {
     
     require.NoError(t, bus.Shutdown())
     
-    assert.Equal(t, 3, len(events))
+    // A worker pool handles events concurrently, so `events` may be in any order. Assert on the set,
+    // never the sequence.
+    assert.ElementsMatch(t, []string{string(EventA), string(EventB), string(EventC)}, events)
 }
 ```
 

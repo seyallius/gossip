@@ -53,7 +53,12 @@ func (eb *EventBus) Shutdown() error
 `Publish` and `Shutdown` both report back. `Publish` returning `false` means the event was dropped --
 a full buffer or a bus that is shutting down -- and `Shutdown` returning an error means the backlog
 was still draining when `ShutdownTimeout` elapsed. Neither can block, and neither is allowed to
-fail silently.
+fail silently: every drop is also counted (`Dropped()`) and passed to `Config.OnDrop`.
+
+**There is no ordering guarantee.** Events are handled by a pool of `Workers` goroutines, so two events
+published one after the other can be handled in either order, or at the same time. Do not build on
+arrival order; if you need it, carry a sequence number in the event, or call `PublishSync` from one
+goroutine.
 
 ### Dispatching Without Holding the Lock
 
@@ -73,11 +78,18 @@ type Config struct {
 }
 ```
 
-Any field left at zero (or negative) falls back to its default: 10 workers, a buffer of 1000, and a
-5 second shutdown timeout. Out-of-range values are replaced rather than honoured, because none of
-them describes a usable bus -- zero workers accepts events and never processes them, and a zero
-buffer makes the channel unbuffered, which turns `Publish`'s non-blocking send into a drop whenever
-no worker happens to be parked on the receive.
+`Workers` must be at least 1 and `BufferSize` at least 0, otherwise `NewEventBus` panics -- a bus with
+no workers would accept events and never process them. A `BufferSize` of 0 is honoured and means an
+unbuffered channel, so `Publish` succeeds only if a worker happens to be idle at that instant. A
+`ShutdownTimeout` of zero or below means the 5 second default. `DefaultConfig()` is 10 workers and a
+buffer of 1000.
+
+Two optional hooks report what would otherwise vanish. `OnDrop(event, reason)` is called for every event
+`Publish` refuses (`reason` is `ErrBufferFull` or `ErrBusClosed`); `OnError(event, subscriptionId, err)`
+is called for every error, or recovered panic, a subscriber produces for an event published with
+`Publish` (`PublishSync` returns its errors to the caller instead). They run on the publisher's and a
+worker's goroutine respectively, so keep them quick and non-blocking. `Dropped()` returns the running
+count of refused events.
 
 ## Event Types and Data Structures
 
@@ -229,10 +241,11 @@ The system is designed to continue operating even when individual processors fai
 - Failed processors don't prevent other processors from running: `dispatch` collects errors per subscription and carries on
 - Event drops during high load are preferred over system overload, and `Publish` reports each one
 
-Panics are the exception. A processor that panics takes down the worker goroutine, and with it the
-process -- the bus does not recover on your behalf, because silently swallowing a panic is how a
-broken handler stays broken. Wrap processors in `middleware.WithRecovery()`, which converts the
-panic into a `ProcessingError` the surrounding middleware can see.
+Panics are contained too, but not swallowed. `dispatch` recovers each processor separately, so a
+panic becomes a `ProcessingError` (stack included) for that one subscription: the other subscribers
+still run, the worker survives, and `Config.OnError` or the `PublishSync` result carries the error.
+`middleware.WithRecovery()` does the same one layer earlier, which is what lets `WithRetry` and
+`WithLogging` see the failure.
 
 This ensures that a single faulty processor or event doesn't bring down the entire event system.
 

@@ -73,14 +73,24 @@ type Config struct {
     Workers         int           // Number of worker goroutines
     BufferSize      int           // Size of the event channel buffer
     ShutdownTimeout time.Duration // How long Shutdown waits for the backlog to drain
+
+    OnDrop  func(event *Event, reason error)                         // optional: Publish refused the event
+    OnError func(event *Event, subscriptionId string, err error)     // optional: a subscriber failed
 }
 ```
 
-Configuration for the event bus. Any field left at zero (or negative) falls back to its default:
-10 workers, a buffer of 1000, and a 5 second shutdown timeout. Out-of-range values are replaced
-rather than honoured -- a bus with no workers would accept events and never process them, and an
-unbuffered channel turns `Publish`'s non-blocking send into a drop whenever no worker is parked on
-the receive.
+Configuration for the event bus. `Workers` must be at least 1 and `BufferSize` at least 0, otherwise `NewEventBus` panics -- a bus with
+no workers would accept events and never process them. A `BufferSize` of 0 is honoured and means an
+unbuffered channel, so `Publish` succeeds only if a worker happens to be idle at that instant. A
+`ShutdownTimeout` of zero or below means the 5 second default. `DefaultConfig()` is 10 workers and a
+buffer of 1000.
+
+`OnDrop` is called by `Publish` for every event it refuses; `reason` is `bus.ErrBufferFull` or
+`bus.ErrBusClosed` (compare with `errors.Is`). It runs on the publisher's goroutine, after the bus's
+lock is released, so it may call back into the bus. `OnError` is called on a worker goroutine for every
+error a subscriber returns, and for every panic it raises (recovered into a `ProcessingError`), for
+events published with `Publish`; `PublishSync` returns its errors instead and does not call it. Both
+must be quick and non-blocking. A panic inside `OnError` is swallowed so it cannot kill the worker.
 
 ### Methods
 
@@ -220,6 +230,7 @@ func NewEventBus(cfg *Config) *EventBus
 ```
 
 Creates a new event bus with the given configuration. If config is nil, uses default configuration.
+Panics if `Workers < 1` or `BufferSize < 0`.
 
 **Example:**
 ```go
@@ -255,8 +266,35 @@ func (eb *EventBus) Publish(event *Event) bool
 ```
 
 Sends an event to all registered processors asynchronously. This method returns immediately and does
-not wait for processors to complete. A full buffer means the event is dropped -- which is what the
-return value is for.
+not wait for processors to complete. A full buffer, or a bus that has been shut down, means the event
+is dropped -- which is what the return value is for. Each drop is also counted by `Dropped()` and
+passed to `Config.OnDrop`; nothing is retried.
+
+Handlers run on a worker pool: two events
+published one after the other can be handled in either order, or at the same time. Do not build on
+arrival order; if you need it, carry a sequence number in the event, or call `PublishSync` from one
+goroutine.
+
+A processor that panics is recovered into an error for that subscription; see `Config.OnError`.
+
+#### Dropped
+
+```go
+func (eb *EventBus) Dropped() uint64
+```
+
+Returns how many events `Publish` has refused since the bus was created.
+
+#### ErrBufferFull and ErrBusClosed
+
+```go
+var (
+    ErrBufferFull = errors.New("event bus buffer is full")
+    ErrBusClosed  = errors.New("event bus is shut down")
+)
+```
+
+The reasons passed to `Config.OnDrop`.
 
 **Example:**
 ```go
@@ -683,16 +721,21 @@ globalBus.Subscribe(UserCreated, myProcessor)
 ### InitGlobalBus
 
 ```go
-func InitGlobalBus(cfg *Config)
+func InitGlobalBus(cfg *Config) error
 ```
 
-Initializes the global bus with a custom configuration. Like `GetGlobalBus`, it runs only once: call
-it during startup, before anything reaches for the bus, or the defaults win.
+Initializes the global bus with a custom configuration. `InitGlobalBus` returns an error if the config is invalid, or if the global bus already exists with a
+different `Workers`, `BufferSize` or `ShutdownTimeout` -- it used to ignore the new config silently. A
+repeat call with an equivalent config is a no-op. `OnDrop` and `OnError` are accepted only by the call
+that creates the bus, because functions cannot be compared. Check the error, and call it before anything
+reaches `GetGlobalBus`.
 
 **Example:**
 ```go
 func main() {
-    bus.InitGlobalBus(&bus.Config{Workers: 20, BufferSize: 5000})
+    if err := bus.InitGlobalBus(&bus.Config{Workers: 20, BufferSize: 5000}); err != nil {
+        log.Fatal(err)
+    }
     defer func() { _ = bus.GetGlobalBus().Shutdown() }()
 }
 ```
