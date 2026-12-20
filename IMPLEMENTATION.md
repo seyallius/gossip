@@ -265,6 +265,9 @@ func NewEvent(eventType EventType, data any) *Event {
 
 // WithMetadata adds metadata to the event and returns the event for chaining.
 func (e *Event) WithMetadata(key string, value any) *Event {
+    if e.Metadata == nil { // an Event built as a struct literal has no map yet
+        e.Metadata = make(map[string]any, 1)
+    }
     e.Metadata[key] = value
     return e
 }
@@ -272,7 +275,7 @@ func (e *Event) WithMetadata(key string, value any) *Event {
 
 The `NewEvent` function automatically sets the timestamp when created, providing a consistent way to track when events occurred. The `WithMetadata` method enables method chaining for fluent API usage.
 
-**Why a constructor?** So you don't forget to initialize `Metadata` or set `Timestamp`. Constructors enforce consistency.
+**Why a constructor?** So you don't forget to initialize `Metadata` or set `Timestamp`. Constructors enforce consistency. (`WithMetadata` also creates the map on demand, so an `Event` built as a struct literal -- common in test fixtures and decoders -- does not panic with "assignment to entry in nil map".)
 
 This is **method chaining**. It lets you write beautiful code:
 

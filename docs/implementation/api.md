@@ -55,7 +55,9 @@ event := NewEvent(UserCreated, &UserData{
 func (e *Event) WithMetadata(key string, value any) *Event
 ```
 
-Adds metadata to the event and returns the event for chaining. This enables fluent API usage.
+Adds metadata to the event and returns the event for chaining. This enables fluent API usage. The
+metadata map is created on demand, so it is safe to call on an `Event` built as a struct literal
+(which has a nil `Metadata`), not only on one from `NewEvent`.
 
 **Example:**
 ```go
