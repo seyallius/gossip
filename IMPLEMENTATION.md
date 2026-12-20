@@ -1353,10 +1353,29 @@ func GetGlobalBus() *EventBus {
 }
 
 // InitGlobalBus initializes the global event bus with custom configuration.
-func InitGlobalBus(cfg *Config) {
+func InitGlobalBus(cfg *Config) error {
+    if cfg == nil {
+        cfg = DefaultConfig()
+    }
+    if err := cfg.validate(); err != nil {
+        return err
+    }
+
+    created := false
     globalBusOnce.Do(func() {
         globalBus = NewEventBus(cfg)
+        created = true
     })
+    if created {
+        return nil
+    }
+
+    // The bus exists already: only an equivalent config is acceptable, and hooks cannot be compared.
+    if cfg.OnDrop != nil || cfg.OnError != nil { return errors.New("...hooks cannot be changed") }
+    if cfg.Workers != globalBus.workers || cfg.BufferSize != cap(globalBus.eventChan) || /* timeout */ {
+        return fmt.Errorf("the global event bus already exists with Workers=%d ...", ...)
+    }
+    return nil
 }
 ```
 
