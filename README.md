@@ -20,43 +20,71 @@ Gossip is **in-process**: `Publish` puts the event on a Go channel and a worker 
 There is no broker and no network hop. It is a way to structure one application around events, not a
 replacement for Kafka, NATS or Redis Pub/Sub.
 
-## ⬆️ Upgrading
+## ⬆️ Migrating from v2
 
-Several behaviours changed in a way existing code can notice. Most are source-compatible -- statement
-calls such as `bus.Publish(e)` still compile -- but read them before you upgrade. Removed or
-retyped API is listed at the end of this section.
+This release has source-breaking changes, so the module is now **v3**. v2 code does not compile
+against it until the steps below are done.
+
+### 1. Change the module path
+
+```bash
+go get github.com/seyallius/gossip/v3
+# rewrite every import in your module (GNU sed; on macOS use `sed -i ''`)
+grep -rl 'seyallius/gossip/v2' --include='*.go' . | xargs sed -i 's#seyallius/gossip/v2#seyallius/gossip/v3#g'
+go mod tidy
+```
+
+Bumping the version in `go.mod` is not enough: a major version is a different import path.
+
+### 2. Fix what no longer compiles
+
+- **Return values were added:** `EventBus.Publish` returns `bool`, `EventBus.Shutdown` returns `error`,
+  `bus.InitGlobalBus` returns `error`, and `batch.Batch.Add` returns `bool`. Calls used as statements
+  (`bus.Publish(e)`, `defer bus.Shutdown()`) still compile. A method value assigned to a variable of the
+  old `func` type, or an interface declaring the old signatures, does not.
+- **Removed:** `bus.DriverType` with `DriverInMemory`, `DriverRedis` and `DriverValkey`, and
+  `filter.FilteredProcessor` (an unused exported struct; `filter.NewFilteredProcessor` is unchanged).
+- **`bus.Config` is no longer comparable.** It holds func fields, so `==` and use as a map key stop
+  compiling, and unkeyed literals (`Config{100, 1000}`) stop compiling. Use keyed fields.
+
+### 3. Adopt the new options
+
+`bus.Config` gained three fields. Without the first two, dropped events and subscriber failures are
+contained but still invisible.
+
+- `OnDrop func(event *event.Event, reason error)` -- called for every event `Publish` refuses
+  (`bus.ErrBufferFull` or `bus.ErrBusClosed`). `EventBus.Dropped()` counts them.
+- `OnError func(event *event.Event, subscriptionId string, err error)` -- called for every error, or
+  recovered panic, a subscriber produces for an event published with `Publish`.
+- `ShutdownTimeout time.Duration` -- how long `Shutdown` waits for the backlog to drain (5s by default).
+
+**Check `InitGlobalBus`'s error.** As a statement it still compiles, but it now returns an error when
+the global bus already exists with a different config -- the case v2 ignored silently. Call it before
+anything reaches `GetGlobalBus`.
+
+### 4. Behaviour changes to know about
 
 **`middleware.WithRecovery()` reports the panic instead of swallowing it.** It used to return nil, so
 a panicking handler was indistinguishable from a clean one. It now returns an `errors.ProcessingError`.
 If you chain it with `WithRetry`, a panicking handler will now be retried.
 
-**`Publish` returns `bool` and `Shutdown` returns `error`.** Statement-style calls are unaffected
-(`bus.Publish(e)` and `defer bus.Shutdown()` still compile). `false` from `Publish` means the event
-was dropped -- a full buffer, or a bus already shutting down.
+**`Publish` reports drops.** `false` means the event was dropped -- a full buffer, or a bus already
+shutting down. `Publish` after `Shutdown` no longer panics.
 
-**`NewEventBus` validates its `Config` and `InitGlobalBus` returns an error.** `Workers < 1` or
-`BufferSize < 0` now panics in `NewEventBus` (v2.2.0 accepted `Workers: 0`, built a bus that processed
-nothing, and panicked later in `Subscribe`). `InitGlobalBus(cfg) error` still compiles as a statement, but ignoring the error ignores
-the bug it reports: a call after `GetGlobalBus` with a different config. Check it.
+**`NewEventBus` validates its `Config`.** `Workers < 1` or `BufferSize < 0` now panics in
+`NewEventBus` (v2.2.0 accepted `Workers: 0`, built a bus that processed nothing, and panicked later in
+`Subscribe`). `BufferSize: 0` is honoured and means an unbuffered channel.
 
 **A panicking subscriber no longer kills the process.** The bus recovers it into an error for that
 subscription and keeps the worker alive. Subscription IDs are unique, so `Unsubscribe(id)` removes
 exactly that subscription.
-
-**New:** `Config.OnDrop`, `Config.OnError` and `EventBus.Dropped()`, so drops and handler errors can
-be logged or alerted on. See the delivery notes under Event Bus.
 
 **`Shutdown` drains before returning.** It used to cancel the context and discard whatever was still
 buffered; it now delivers those events, waits for the workers, and cancels the context last. If your
 code sleeps after publishing to give handlers time to run, you can usually delete the sleep. It waits
 at most `Config.ShutdownTimeout` (5s by default) and returns a `TimeoutError` if that elapses.
 
-**Source-breaking changes since v2.2.0.** `bus.DriverType` and its constants (`DriverInMemory`,
-`DriverRedis`, `DriverValkey`, unused) and `filter.FilteredProcessor` (an unused exported struct) were
-removed. `bus.Config` now holds func fields, so it is no longer comparable and unkeyed literals
-(`Config{100, 1000}`) stop compiling -- use keyed fields. `Publish`, `Shutdown`, `InitGlobalBus` and
-`batch.Add` gained return values: calls as statements are fine, but a method value assigned to a
-`func(*event.Event)` variable, or an interface declaring the old signatures, no longer compiles.
+**Events have no ordering guarantee.** They are handled by a worker pool.
 
 Smaller: the `*Errorf` error constructors now leave `Message` empty and put the formatted text in
 `Err`, which is what lets the format string wrap a cause with `%w`. `Error()` output is unchanged

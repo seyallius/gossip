@@ -68,6 +68,9 @@ There is no broker and no network hop. It is a way to structure one application 
 replacement for Kafka, NATS or Redis Pub/Sub. Events are handled by a worker pool, so there is **no
 ordering guarantee** between them.
 
+> **Upgrading from v2?** The module path is now `github.com/seyallius/gossip/v3` and a few signatures
+> changed. See "Migrating from v2" in the [README](../README.md).
+
 ## 📚 Navigation
 
 Get started with Gossip by exploring our documentation:

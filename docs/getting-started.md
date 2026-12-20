@@ -10,6 +10,9 @@ To install Gossip, use `go get`:
 go get github.com/seyallius/gossip/v3
 ```
 
+Coming from v2? The module path changed to `/v3` and a few signatures changed; see
+the "Migrating from v2" section of the [README](../README.md).
+
 ## 🚀 Quick Start
 
 ### Basic Event Bus Usage
