@@ -3,6 +3,8 @@ package bus
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -288,5 +290,64 @@ func TestRegression_InitGlobalBusAfterGet(t *testing.T) {
 	}
 	if err := InitGlobalBus(&Config{Workers: 0}); err == nil {
 		t.Fatal("invalid config must be an error")
+	}
+}
+
+// SubscribeMultiple/UnsubscribeMultiple (used by casdoor) must hand out distinct ids and remove only
+// what they are given.
+func TestSubscribeMultipleAndUnsubscribeMultiple(t *testing.T) {
+	eb := NewEventBus(nil) // nil means DefaultConfig
+	defer eb.Shutdown()
+	other := event.EventType("other")
+	var hits atomic.Int32
+	ids := eb.SubscribeMultiple([]event.EventType{regTyp, other}, func(context.Context, *event.Event) error { hits.Add(1); return nil })
+	keep := eb.Subscribe(regTyp, regNoop)
+	if len(ids) != 2 || ids[0] == ids[1] || keep == ids[0] {
+		t.Fatalf("ids not distinct: %v %q", ids, keep)
+	}
+	eb.PublishSync(context.Background(), event.NewEvent(regTyp, nil))
+	eb.PublishSync(context.Background(), event.NewEvent(other, nil))
+	if hits.Load() != 2 {
+		t.Fatalf("hits=%d, want 2", hits.Load())
+	}
+	eb.UnsubscribeMultiple(ids)
+	eb.PublishSync(context.Background(), event.NewEvent(regTyp, nil))
+	if hits.Load() != 2 {
+		t.Fatal("processor still subscribed after UnsubscribeMultiple")
+	}
+	if !eb.Unsubscribe(keep) || eb.Unsubscribe(keep) || eb.Unsubscribe("no-such-id") {
+		t.Fatal("Unsubscribe should report true once, then false")
+	}
+}
+
+// A subscription with a nil processor is skipped, not a nil-call panic.
+func TestNilProcessorIsSkipped(t *testing.T) {
+	eb := NewEventBus(DefaultConfig())
+	defer eb.Shutdown()
+	eb.Subscribe(regTyp, nil)
+	if errs := eb.PublishSync(context.Background(), event.NewEvent(regTyp, nil)); len(errs) != 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+}
+
+// The create-first path of InitGlobalBus cannot share a process with the tests above (the global
+// bus is a sync.Once), so it runs in a re-executed test binary.
+func TestInitGlobalBusBeforeGet(t *testing.T) {
+	if os.Getenv("GOSSIP_INIT_FIRST") == "1" {
+		if err := InitGlobalBus(&Config{Workers: 100, BufferSize: 1000}); err != nil {
+			t.Fatal(err)
+		}
+		if g := GetGlobalBus(); g.workers != 100 || cap(g.eventChan) != 1000 {
+			t.Fatalf("config not applied: workers=%d buffer=%d", g.workers, cap(g.eventChan))
+		}
+		if err := InitGlobalBus(&Config{Workers: 100, BufferSize: 1000}); err != nil {
+			t.Fatalf("equivalent repeat call: %v", err)
+		}
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestInitGlobalBusBeforeGet$")
+	cmd.Env = append(os.Environ(), "GOSSIP_INIT_FIRST=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child failed: %v\n%s", err, out)
 	}
 }
