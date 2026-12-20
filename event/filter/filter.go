@@ -7,8 +7,8 @@ package filter
 import (
 	"context"
 
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/sub"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/sub"
 )
 
 // ----------------------------------------------- Types -------------------------------------------- //

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/seyallius/gossip/v2/event"
+	"github.com/seyallius/gossip/v3/event"
 )
 
 // run from cwd: go test -bench=. -benchmem -cpuprofile=cpu.prof ./ -count=3

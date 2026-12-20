@@ -10,10 +10,10 @@ import (
 	"fmt"
 	"log"
 
-	gossip "github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/bus"
-	goserr "github.com/seyallius/gossip/v2/event/errors"
-	gosutils "github.com/seyallius/gossip/v2/event/utils"
+	gossip "github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/bus"
+	goserr "github.com/seyallius/gossip/v3/event/errors"
+	gosutils "github.com/seyallius/gossip/v3/event/utils"
 )
 
 // ----------------------------------------------- Types -------------------------------------------- //

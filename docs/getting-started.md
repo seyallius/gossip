@@ -7,7 +7,7 @@ This guide will help you get up and running with Gossip, from installation to yo
 To install Gossip, use `go get`:
 
 ```bash
-go get github.com/seyallius/gossip/v2
+go get github.com/seyallius/gossip/v3
 ```
 
 ## 🚀 Quick Start
@@ -22,8 +22,8 @@ package main
 import (
 	"context"
 	"log"
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/bus"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/bus"
 )
 
 // Define event types
@@ -102,8 +102,8 @@ func main() {
 package main
 
 import (
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/bus"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/bus"
 )
 
 func main() {
@@ -137,8 +137,8 @@ package main
 import (
 	"context"
 	"log"
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/bus"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/bus"
 )
 
 const (
@@ -203,8 +203,8 @@ package main
 import (
 	"context"
 	"log"
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/bus"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/bus"
 )
 
 func main() {
@@ -394,7 +394,7 @@ errors := eventBus.PublishSync(ctx, event)
 Conditionally execute processors based on event properties:
 
 ```go
-import "github.com/seyallius/gossip/v2/event/filter"
+import "github.com/seyallius/gossip/v3/event/filter"
 
 // Filter by metadata
 highPriorityFilter := filter.FilterByMetadata("priority", "high")
@@ -418,7 +418,7 @@ eventBus.Subscribe(UserCreated, filteredProcessor)
 Chain behaviors around processors:
 
 ```go
-import "github.com/seyallius/gossip/v2/event/middleware"
+import "github.com/seyallius/gossip/v3/event/middleware"
 
 // Chain multiple middleware. Order is outermost-first, so WithRecovery goes last: it turns a panic
 // into an error, and everything wrapped around it gets to see that error.
@@ -440,7 +440,7 @@ Use it so that middleware around it (`WithRetry`, `WithLogging`) sees the panic 
 Process events in groups for efficiency:
 
 ```go
-import "github.com/seyallius/gossip/v2/event/batch"
+import "github.com/seyallius/gossip/v3/event/batch"
 
 // Batch processor function
 batchProcessor := func(ctx context.Context, events []*event.Event) error {

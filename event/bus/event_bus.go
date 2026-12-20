@@ -13,9 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/seyallius/gossip/v2/event"
-	goserr "github.com/seyallius/gossip/v2/event/errors"
-	"github.com/seyallius/gossip/v2/event/sub"
+	"github.com/seyallius/gossip/v3/event"
+	goserr "github.com/seyallius/gossip/v3/event/errors"
+	"github.com/seyallius/gossip/v3/event/sub"
 )
 
 // ------------------------------------ Types, Variables & Constants -------------------------------- //

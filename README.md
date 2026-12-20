@@ -65,7 +65,7 @@ except that it no longer prints the message twice.
 ## 📦 Installation
 
 ```bash
-go get github.com/seyallius/gossip/v2
+go get github.com/seyallius/gossip/v3
 ```
 
 ## 🚀 Quick Start
@@ -78,8 +78,8 @@ package main
 import (
 	"context"
 	"log"
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/bus"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/bus"
 )
 
 // Define event types
@@ -124,7 +124,7 @@ func main() {
 Gossip provides standard error types for conditional logic and error handling, including both constructor functions and pre-defined constants similar to `io.EOF` or `redis.Nil`:
 
 ```go
-import "github.com/seyallius/gossip/v2/event/errors"
+import "github.com/seyallius/gossip/v3/event/errors"
 
 // In your event processor - using constructor functions for custom messages
 func myProcessor(ctx context.Context, event *event.Event) error {
@@ -291,7 +291,7 @@ errors := eventBus.PublishSync(ctx, event)
 Conditionally execute processors based on event properties:
 
 ```go
-import "github.com/seyallius/gossip/v2/event/filter"
+import "github.com/seyallius/gossip/v3/event/filter"
 
 // Filter by metadata
 highPriorityFilter := filter.FilterByMetadata("priority", "high")
@@ -315,7 +315,7 @@ eventBus.Subscribe(UserCreated, filteredProcessor)
 Chain behaviors around processors:
 
 ```go
-import "github.com/seyallius/gossip/v2/event/middleware"
+import "github.com/seyallius/gossip/v3/event/middleware"
 
 // Chain multiple middleware. Order is outermost-first, so WithRecovery goes last: it turns a panic
 // into an error, and everything wrapped around it gets to see that error.
@@ -338,7 +338,7 @@ or `WithLogging` outside it sees a failure instead of an unwound stack.
 Process events in groups for efficiency:
 
 ```go
-import "github.com/seyallius/gossip/v2/event/batch"
+import "github.com/seyallius/gossip/v3/event/batch"
 
 // Batch processor function
 batchProcessor := func(ctx context.Context, events []*event.Event) error {
@@ -376,7 +376,7 @@ Without `OnError`, a failing `BatchProcessor` is silent -- the batch is gone and
 ### 5. Safe Type Casting
 Safely cast event data with configurable nil-checking strategies to avoid the infamous "typed nil" panic trap:
 ```go
-import "github.com/seyallius/gossip/v2/event/utils"
+import "github.com/seyallius/gossip/v3/event/utils"
 
 // 🚀 Fast path (default): Only checks for untyped nils (Zero overhead)
 data, err := utils.CastEventData[*UserData](event)

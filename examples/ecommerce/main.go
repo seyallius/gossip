@@ -10,12 +10,12 @@ import (
 	"log"
 	"time"
 
-	gossip "github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/batch"
-	"github.com/seyallius/gossip/v2/event/bus"
-	goserr "github.com/seyallius/gossip/v2/event/errors"
-	"github.com/seyallius/gossip/v2/event/filter"
-	"github.com/seyallius/gossip/v2/event/middleware"
+	gossip "github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/batch"
+	"github.com/seyallius/gossip/v3/event/bus"
+	goserr "github.com/seyallius/gossip/v3/event/errors"
+	"github.com/seyallius/gossip/v3/event/filter"
+	"github.com/seyallius/gossip/v3/event/middleware"
 )
 
 // E-commerce event types.

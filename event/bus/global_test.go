@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/testdata"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/testdata"
 )
 
 // TestGlobalBus tests the global bus functionality.

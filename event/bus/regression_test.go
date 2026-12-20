@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/seyallius/gossip/v2/event"
+	"github.com/seyallius/gossip/v3/event"
 )
 
 // Regression tests for the eight bugs reported against v2.2.0. They started life as

@@ -10,10 +10,10 @@ import (
 	"log"
 	"time"
 
-	gossip "github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/bus"
-	goserr "github.com/seyallius/gossip/v2/event/errors"
-	"github.com/seyallius/gossip/v2/event/middleware"
+	gossip "github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/bus"
+	goserr "github.com/seyallius/gossip/v3/event/errors"
+	"github.com/seyallius/gossip/v3/event/middleware"
 )
 
 // Custom event types for auth service.

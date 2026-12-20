@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/sub"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/sub"
 )
 
 // Define the Processor type alias to avoid import issues
