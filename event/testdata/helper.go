@@ -4,7 +4,7 @@
 // Package testdata. helper provides test helpers.
 package testdata
 
-import "github.com/seyallius/gossip/v2/event"
+import "github.com/seyallius/gossip/v3/event"
 
 // -------------------------------------------- Event Data Structs --------------------------------------------
 

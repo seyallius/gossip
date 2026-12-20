@@ -55,14 +55,21 @@ Now `CreateUser` doesn't give a damn about emails, logs, metrics, notifications.
 
 - **🔒 Strongly-typed events** - No string typos with `EventType` constants
 - **⚡ Async by default** - Non-blocking event dispatch with worker pools
-- **🔌 Pluggable providers** - In-memory, Valkey or Redis Pub/Sub support
 - **🎯 Event filtering** - Conditional processor execution
 - **📦 Batch processing** - Process multiple events efficiently
 - **🔄 Bulk subscription** - Subscribe to multiple event types with a single processor
 - **🔧 Middleware support** - Retry, timeout, logging, recovery
-- **🎚️ Priority queues** - Handle critical events first
-- **🛡️ Thread-safe** - Concurrent publish/subscribe operations
-- **🧹 Graceful shutdown** - Wait for in-flight events
+- **🛡️ Thread-safe** - Concurrent publish/subscribe operations; a panicking subscriber is contained
+- **📣 No silent loss** - `Publish` reports drops (`false`, `Dropped()`, `Config.OnDrop`) and `Config.OnError` reports handler errors
+- **🧹 Graceful shutdown** - Drains the backlog, so accepted events are not dropped on the way out
+
+Gossip is **in-process**: `Publish` puts the event on a Go channel and a worker goroutine picks it up.
+There is no broker and no network hop. It is a way to structure one application around events, not a
+replacement for Kafka, NATS or Redis Pub/Sub. Events are handled by a worker pool, so there is **no
+ordering guarantee** between them.
+
+> **Upgrading from v2?** The module path is now `github.com/seyallius/gossip/v3` and a few signatures
+> changed. See "Migrating from v2" in the [README](../README.md).
 
 ## 📚 Navigation
 

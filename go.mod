@@ -1,4 +1,4 @@
-module github.com/seyallius/gossip/v2
+module github.com/seyallius/gossip/v3
 
 go 1.25
 

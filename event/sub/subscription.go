@@ -8,7 +8,7 @@ package sub
 import (
 	"context"
 
-	"github.com/seyallius/gossip/v2/event"
+	"github.com/seyallius/gossip/v3/event"
 )
 
 // EventProcessor is a function that processes events.

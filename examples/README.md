@@ -19,13 +19,13 @@ This guide provides extensive documentation for using Gossip in real-world appli
 ### Installation
 
 ```bash
-go get github.com/seyallius/gossip/v2
+go get github.com/seyallius/gossip/v3
 ```
 
 ### Import in Your Code
 
 ```go
-import gossip "github.com/seyallius/gossip/v2/event"
+import gossip "github.com/seyallius/gossip/v3/event"
 ```
 
 ---
@@ -109,7 +109,7 @@ Create a dedicated file for event types:
 // events/types.go
 package events
 
-import gossip "github.com/seyallius/gossip/v2/event"
+import gossip "github.com/seyallius/gossip/v3/event"
 
 const (
     // User events
@@ -168,15 +168,16 @@ package main
 import (
 	"log"
 
-	"github.com/seyallius/gossip/v2/event/bus"
+	"github.com/seyallius/gossip/v3/event/bus"
 )
 
 var eventBus *bus.EventBus
 
 func initEventBus() {
 	config := &bus.Config{
-		Workers:    10,   // Adjust based on load
-		BufferSize: 1000, // Adjust based on event volume
+		Workers:         10,              // Adjust based on load
+		BufferSize:      1000,            // Adjust based on event volume
+		ShutdownTimeout: 5 * time.Second, // How long Shutdown waits for the backlog to drain
 	}
 
 	eventBus = bus.NewEventBus(config)
@@ -185,7 +186,14 @@ func initEventBus() {
 
 func main() {
 	initEventBus()
-	defer eventBus.Shutdown()
+
+	// Shutdown drains the backlog before returning, and reports an error if that outran
+	// ShutdownTimeout. It is idempotent, so a second call anywhere is harmless.
+	defer func() {
+		if err := eventBus.Shutdown(); err != nil {
+			log.Printf("event bus shutdown did not finish cleanly: %v", err)
+		}
+	}()
 
 	// Register handlers
 	registerProcessors()
@@ -204,8 +212,8 @@ Create handler registration function:
 package handlers
 
 import (
-	"github.com/seyallius/gossip/v2"
-	"github.com/seyallius/gossip/v2/event/bus"
+	"github.com/seyallius/gossip/v3"
+	"github.com/seyallius/gossip/v3/event/bus"
 
 	"yourapp/events"
 )
@@ -233,9 +241,9 @@ func RegisterProcessors(eventBus *bus.EventBus) {
 package services
 
 import (
-	"github.com/seyallius/gossip/v2"
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/bus"
+	"github.com/seyallius/gossip/v3"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/bus"
 
 	"yourapp/events"
 )
@@ -261,7 +269,11 @@ func (s *UserService) CreateUser(email, username string) error {
 		WithMetadata("source", "api").
 		WithMetadata("request_id", getRequestID())
 
-	s.eventBus.Publish(event)
+	// Publish never blocks, so it reports back instead of dropping silently: false means the buffer
+	// was full or the bus is shutting down.
+	if !s.eventBus.Publish(event) {
+		return goserr.NewProcessingErrorf("event bus rejected the %s event", events.UserCreated)
+	}
 
 	return nil
 }
@@ -448,16 +460,19 @@ Chain multiple middleware for robust handling:
 
 ```go
 handler := middleware.Chain(
-    middleware.WithRecovery(),                      // Catch panics
+    middleware.WithLogging("orders", logFn),        // Log execution
     middleware.WithRetry(3, 100*time.Millisecond),  // Retry on failure
     middleware.WithTimeout(5*time.Second),          // Prevent hanging
-    middleware.WithLogging(),                       // Log execution
+    middleware.WithRecovery(),                      // Turn panics into errors
 )(myProcessor)
 
 bus.Subscribe(UserCreated, handler)
 ```
 
-**Order matters:** Place recovery first to catch all panics.
+**Order matters:** the first middleware is the outermost wrapper, so put `WithRecovery` **last**. It
+converts a panic into an error, and everything wrapped around it then sees that error -- retry retries
+it, logging records it. Put it first instead and it catches the panic only after it has unwound past
+them, so neither ever knows anything went wrong.
 
 ### 2. Conditional Processing with Filters
 
@@ -498,7 +513,13 @@ batchProcessor := func(ctx context.Context, events []*event.Event) error {
 }
 
 processor := gossip.NewBatchProcessor(OrderCreated, batchConfig, batchProcessor)
-defer processor.Shutdown()
+
+// Order matters: the bus feeds the batch, so drain the bus first. Deferring both would run them in
+// the opposite order and the batch would refuse the tail of the backlog.
+defer func() {
+    _ = bus.Shutdown()
+    processor.Shutdown()
+}()
 
 bus.Subscribe(OrderCreated, processor.AsEventProcessor())
 ```
@@ -681,10 +702,17 @@ func main() {
 ```go
 func main() {
     bus := gossip.NewEventBus(config)
-    defer bus.Shutdown() // Graceful cleanup
+    defer func() {
+        // Drains the backlog, then reports if that outran ShutdownTimeout
+        if err := bus.Shutdown(); err != nil {
+            log.Printf("event bus shutdown did not finish cleanly: %v", err)
+        }
+    }()
     // ... application code ...
 }
 ```
+
+Without it, everything still sitting in the buffer when the process exits is simply lost.
 
 ### 4. Circular Event Dependencies
 
@@ -771,8 +799,8 @@ errors := bus.PublishSync(ctx, criticalEvent)
 ## Additional Resources
 
 - [Main README](../README.md) - Library overview
-- [API Documentation](https://pkg.go.dev/github.com/seyallius/gossip/v2)
-- [GitHub Issues](https://github.com/seyallius/gossip/v2/issues)
+- [API Documentation](https://pkg.go.dev/github.com/seyallius/gossip/v3)
+- [GitHub Issues](https://github.com/seyallius/gossip/v3/issues)
 
 ---
 

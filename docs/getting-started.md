@@ -7,8 +7,11 @@ This guide will help you get up and running with Gossip, from installation to yo
 To install Gossip, use `go get`:
 
 ```bash
-go get github.com/seyallius/gossip/v2
+go get github.com/seyallius/gossip/v3
 ```
+
+Coming from v2? The module path changed to `/v3` and a few signatures changed; see
+the "Migrating from v2" section of the [README](../README.md).
 
 ## 🚀 Quick Start
 
@@ -22,8 +25,8 @@ package main
 import (
 	"context"
 	"log"
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/bus"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/bus"
 )
 
 // Define event types
@@ -37,9 +40,13 @@ type UserData struct {
 }
 
 func main() {
-	// Initialize event bus with default in-memory provider
+	// Initialize event bus. Shutdown drains everything the bus accepted before it returns.
 	eventBus := bus.NewEventBus(bus.DefaultConfig())
-	defer eventBus.Shutdown()
+	defer func() {
+		if err := eventBus.Shutdown(); err != nil {
+			log.Printf("event bus shutdown did not finish cleanly: %v", err)
+		}
+	}()
 
 	// Subscribe processor
 	eventBus.Subscribe(UserCreated, func(ctx context.Context, eventToPub *event.Event) error {
@@ -53,7 +60,9 @@ func main() {
 		UserID:   "123",
 		Username: "alice",
 	})
-	eventBus.Publish(evnt)
+	if !eventBus.Publish(evnt) {
+		log.Printf("event bus rejected the %s event", UserCreated)
+	}
 
 	// Example of SubscribeMultiple - subscribe to multiple event types with one processor
 	const (
@@ -96,12 +105,16 @@ func main() {
 package main
 
 import (
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/bus"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/bus"
 )
 
 func main() {
-	eventBus := bus.InitGlobalBus(bus.DefaultConfig())
+	// InitGlobalBus must run before anything calls GetGlobalBus, and it reports a conflict
+	if err := bus.InitGlobalBus(bus.DefaultConfig()); err != nil {
+		panic(err)
+	}
+	eventBus := bus.GetGlobalBus()
 	defer eventBus.Shutdown()
 
 	// use eventBus just like above
@@ -127,8 +140,8 @@ package main
 import (
 	"context"
 	"log"
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/bus"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/bus"
 )
 
 const (
@@ -182,9 +195,10 @@ func main() {
 }
 ```
 
-### Using Redis Provider
+### Subscribing to Multiple Event Types
 
-For distributed systems, you can use the Redis provider:
+One processor can serve several event types, which is what you want for audit logging, metrics, or
+any other cross-cutting concern:
 
 ```go
 package main
@@ -192,19 +206,12 @@ package main
 import (
 	"context"
 	"log"
-	"github.com/seyallius/gossip/v2/event"
-	"github.com/seyallius/gossip/v2/event/bus"
+	"github.com/seyallius/gossip/v3/event"
+	"github.com/seyallius/gossip/v3/event/bus"
 )
 
 func main() {
-	// Initialize event bus with Redis provider
 	config := &bus.Config{
-		Driver: bus.DriverRedis,
-		RedisConfig: &RedisConfig{
-			RedisAddr: "localhost:6379",
-			RedisPwd:  "", // Set your Redis password
-			RedisDB:   0,
-		},
 		Workers:    10,
 		BufferSize: 1000,
 	}
@@ -319,29 +326,44 @@ eventBus.UnsubscribeMultiple(subscriptionIDs)
 
 ```go
 config := &bus.Config{
-    Workers:    20,     // Number of worker goroutines
-    BufferSize: 2000,   // Event channel buffer size
+    Workers:         20,              // Number of worker goroutines
+    BufferSize:      2000,            // Event channel buffer size
+    ShutdownTimeout: 5 * time.Second, // How long Shutdown waits for the backlog to drain
 }
 eventBus := bus.NewEventBus(config)
-defer eventBus.Shutdown()
+defer func() {
+    if err := eventBus.Shutdown(); err != nil {
+        log.Printf("event bus shutdown did not finish cleanly: %v", err)
+    }
+}()
 ```
 
-### Provider Configuration
+`Workers` must be at least 1 and `BufferSize` at least 0, otherwise `NewEventBus` panics -- a bus with
+no workers would accept events and never process them. A `BufferSize` of 0 is honoured and means an
+unbuffered channel, so `Publish` succeeds only if a worker happens to be idle at that instant. A
+`ShutdownTimeout` of zero or below means the 5 second default. `DefaultConfig()` is 10 workers and a
+buffer of 1000.
 
-Gossip supports different transport providers:
+Two optional hooks report what would otherwise vanish. `OnDrop(event, reason)` is called for every event
+`Publish` refuses (`reason` is `ErrBufferFull` or `ErrBusClosed`); `OnError(event, subscriptionId, err)`
+is called for every error, or recovered panic, a subscriber produces for an event published with
+`Publish` (`PublishSync` returns its errors to the caller instead). They run on the publisher's and a
+worker's goroutine respectively, so keep them quick and non-blocking. `Dropped()` returns the running
+count of refused events.
 
-**Memory Provider (Default):**
-- Fastest option for single-application scenarios
-- Events stay within the same process
-- No external dependencies
+**There is no ordering guarantee.** Events are handled by a pool of `Workers` goroutines, so two events
+published one after the other can be handled in either order, or at the same time. Do not build on
+arrival order; if you need it, carry a sequence number in the event, or call `PublishSync` from one
+goroutine.
 
-**Redis Provider:**
-- For distributed systems across multiple services
-- Events can cross process boundaries
-- Requires Redis server
+### Scope
 
-**Valkey Provider:**
-> Will panic as it's not implemented and is planned for future.
+Gossip is **in-process**. `Publish` puts the event on a Go channel and a worker goroutine picks it up:
+there is no broker, no network hop, and no delivery to other processes. It is a way to structure one
+application around events, and it is not a replacement for Kafka, NATS or Redis Pub/Sub.
+
+A consequence worth stating plainly: events that are still in the buffer when the process dies are
+gone. `Shutdown` drains what has been accepted, but nothing survives a crash.
 
 ## 🧩 Components Quick Start
 
@@ -352,17 +374,19 @@ The event bus handles publishing and subscribing to events:
 ```go
 // Initialize with custom config
 config := &bus.Config{
-    Workers:    20,     // Number of worker goroutines
-    BufferSize: 2000,   // Event channel buffer size
+    Workers:    20,   // Number of worker goroutines
+    BufferSize: 2000, // Event channel buffer size
 }
 eventBus := bus.NewEventBus(config)
-defer eventBus.Shutdown()
+defer func() { _ = eventBus.Shutdown() }()
 
-// Subscribe to events
-eventBus.Subscribe(UserCreated, myProcessor)
+// Subscribe to events (keep the ID if you will ever unsubscribe)
+subscriptionID := eventBus.Subscribe(UserCreated, myProcessor)
 
-// Publish events (async)
-eventBus.Publish(event)
+// Publish events (async) - false means the event was dropped
+if !eventBus.Publish(event) {
+    log.Printf("event bus rejected the %s event", UserCreated)
+}
 
 // Publish events (sync - waits for all processors to complete)
 errors := eventBus.PublishSync(ctx, event)
@@ -373,7 +397,7 @@ errors := eventBus.PublishSync(ctx, event)
 Conditionally execute processors based on event properties:
 
 ```go
-import "github.com/seyallius/gossip/v2/event/filter"
+import "github.com/seyallius/gossip/v3/event/filter"
 
 // Filter by metadata
 highPriorityFilter := filter.FilterByMetadata("priority", "high")
@@ -397,25 +421,29 @@ eventBus.Subscribe(UserCreated, filteredProcessor)
 Chain behaviors around processors:
 
 ```go
-import "github.com/seyallius/gossip/v2/event/middleware"
+import "github.com/seyallius/gossip/v3/event/middleware"
 
-// Chain multiple middleware
+// Chain multiple middleware. Order is outermost-first, so WithRecovery goes last: it turns a panic
+// into an error, and everything wrapped around it gets to see that error.
 processor := middleware.Chain(
     middleware.WithRetry(3, 100*time.Millisecond),
     middleware.WithTimeout(5*time.Second),
-    middleware.WithLogging("processing event", log.Println),
+    middleware.WithLogging("processing event", func(message string) { log.Println(message) }),
     middleware.WithRecovery(),
 )(myProcessor)
 
 eventBus.Subscribe(UserCreated, processor)
 ```
 
+The bus already recovers a panicking processor, so `WithRecovery` is not what keeps the process alive.
+Use it so that middleware around it (`WithRetry`, `WithLogging`) sees the panic as a failure.
+
 ### 4. Batch Processing
 
 Process events in groups for efficiency:
 
 ```go
-import "github.com/seyallius/gossip/v2/event/batch"
+import "github.com/seyallius/gossip/v3/event/batch"
 
 // Batch processor function
 batchProcessor := func(ctx context.Context, events []*event.Event) error {
@@ -430,21 +458,36 @@ batchProcessor := func(ctx context.Context, events []*event.Event) error {
 
 // Configure batch processing
 batchConfig := batch.BatchConfig{
-    BatchSize:   100,              // Process in groups of 100
-    FlushPeriod: 5 * time.Second,  // Flush every 5 seconds if not full
+    BatchSize:   100,             // Process in groups of 100
+    FlushPeriod: 5 * time.Second, // Flush every 5 seconds if not full; 0 disables time-based flushing
+    OnError: func(ctx context.Context, events []*event.Event, err error) {
+        log.Printf("batch of %d events failed: %v", len(events), err)
+    },
 }
 
 // Create batch processor
 processor := batch.NewBatchProcessor(UserCreated, batchConfig, batchProcessor)
 eventBus.Subscribe(UserCreated, processor.AsEventProcessor())
+
+// Order matters on the way out: the bus feeds the batch, so drain the bus first
+defer func() {
+    _ = eventBus.Shutdown()
+    processor.Shutdown()
+}()
 ```
 
+Without `OnError`, a failing `BatchProcessor` is silent -- the batch is gone and nothing is told.
+`processor.Shutdown()` flushes the partial batch and blocks until it has actually been processed.
+
 ## 🧪 Testing
+
+Synchronise on `Shutdown()`, not on a sleep. It drains everything the bus has accepted and returns
+when the workers are done, so the assertion is exact and there is no timing to tune:
 
 ```go
 func TestMyProcessor(t *testing.T) {
     eventBus := bus.NewEventBus(bus.DefaultConfig())
-    defer eventBus.Shutdown()
+    defer eventBus.Shutdown() // idempotent, so this is just a safety net
 
     received := false
     processor := func(ctx context.Context, event *event.Event) error {
@@ -453,12 +496,14 @@ func TestMyProcessor(t *testing.T) {
     }
 
     eventBus.Subscribe(UserCreated, processor)
-    eventBus.Publish(event.NewEvent(UserCreated, nil))
+    require.True(t, eventBus.Publish(event.NewEvent(UserCreated, nil)))
 
-    time.Sleep(100 * time.Millisecond)
+    require.NoError(t, eventBus.Shutdown())
     assert.True(t, received)
 }
 ```
+
+`PublishSync` is the other option, when the test wants the processors' errors as well.
 
 ## 🎯 Best Practices
 
@@ -481,6 +526,14 @@ func TestMyProcessor(t *testing.T) {
 - Adjust `Workers` based on event volume
 - Set `BufferSize` based on peak load expectations
 - Use batch processing for high-volume scenarios
+
+### 5. Check What the API Tells You
+- `Publish` returns `false` when the event was dropped -- a full buffer or a bus shutting down; set
+  `Config.OnDrop` to log or alert on it
+- `Config.OnError` receives handler errors and recovered panics from `Publish`ed events
+- `Shutdown` returns an error when the backlog outran `ShutdownTimeout`
+- `BatchConfig.OnError` is the only way to learn that a batch failed
+- Events have no ordering guarantee
 
 ## Next Steps
 
